@@ -1,3 +1,4 @@
+import re
 import hmac
 import io
 import json
@@ -95,6 +96,7 @@ def init_db():
         ("containers", "parent_id", "INTEGER REFERENCES containers(id)"),
         ("containers", "is_virtual", "INTEGER NOT NULL DEFAULT 0"),
         ("containers", "from_stock_sheet", "INTEGER NOT NULL DEFAULT 0"),
+        ("containers", "from_elementos", "INTEGER NOT NULL DEFAULT 0"),
         ("products", "item", "TEXT NOT NULL DEFAULT ''"),
         ("products", "color", "TEXT NOT NULL DEFAULT ''"),
         ("products", "size", "TEXT NOT NULL DEFAULT ''"),
@@ -975,7 +977,55 @@ def optional_label_fields(row):
     return str(color_name).strip().upper(), str(season).strip().upper()
 
 
-def import_elementos_sheet(db, sheet):
+# Ubicaciones tipo "S RACKS 4-1-1(4)" o "S-RACK 25 - 8(2)": rack 4, posición 1, caja 1, 4 unidades.
+S_RACK_PATTERN = re.compile(r"\bS\s*-?\s*RACKS?\s*(\d+)((?:\s*-\s*\d+)*)\s*\((\d+)\)", re.IGNORECASE)
+
+
+def parse_s_racks(text):
+    """Devuelve [(rack, detalle posición-caja, unidades)] de las ubicaciones S RACK de una celda."""
+    found = []
+    for rack, rest, qty in S_RACK_PATTERN.findall(text or ""):
+        detail = "-".join(part.strip() for part in rest.split("-") if part.strip())
+        found.append((int(rack), detail, int(qty)))
+    return found
+
+
+def load_s_racks(db, cleaned, site):
+    """Crea un S RACK por cada número de rack principal y le carga las unidades de la planilla."""
+    per_rack = {}
+    for item in cleaned:
+        for rack, _detail, qty in parse_s_racks(item[7]):
+            if qty > 0:
+                bucket = per_rack.setdefault(rack, {})
+                bucket[item[0]] = bucket.get(item[0], 0) + qty
+    # La planilla es una foto completa: se reemplaza el stock de los S RACK cargados antes en este depósito.
+    db.execute("DELETE FROM stock WHERE container_id IN (SELECT id FROM containers WHERE from_elementos=1 AND site=?)", (site,))
+    created = units = 0
+    names = []
+    for rack in sorted(per_rack):
+        name = f"S RACK {rack}"
+        found = db.execute("SELECT id FROM containers WHERE active=1 AND is_virtual=0 AND from_stock_sheet=0 AND site=? "
+                           "AND REPLACE(REPLACE(UPPER(name),'-',' '),'  ',' ') IN (?,?)",
+                           (site, name, f"S RACKS {rack}")).fetchone()
+        if found:
+            db.execute("UPDATE containers SET from_elementos=1 WHERE id=?", (found["id"],))
+        else:
+            code = next_container_code(db)
+            db.execute("INSERT INTO containers(code,name,location,site,parent_id,from_elementos,created_at) "
+                       "VALUES(?,?,?,?,NULL,1,?)", (code, name, "Planilla elementos", site, now_text()))
+            found = db.execute("SELECT id FROM containers WHERE code=?", (code,)).fetchone()
+            created += 1
+        names.append(name)
+        for sku, qty in per_rack[rack].items():
+            product = db.execute("SELECT id FROM products WHERE sku=?", (sku,)).fetchone()
+            db.execute("INSERT INTO stock(container_id,product_id,quantity) VALUES(?,?,?) "
+                       "ON CONFLICT(container_id,product_id) DO UPDATE SET quantity=excluded.quantity",
+                       (found["id"], product["id"], qty))
+            units += qty
+    return {"racks": names, "created": created, "units": units}
+
+
+def import_elementos_sheet(db, sheet, site="Retiro"):
     headers = [str(cell or "").strip().lower() for cell in next(sheet.iter_rows(min_row=1, max_row=1, values_only=True))]
     required = ["codigo", "nombre", "item", "color", "talle", "descripcion", "unidades"]
     if not set(required).issubset(headers):
@@ -1021,8 +1071,9 @@ def import_elementos_sheet(db, sheet):
             # Zero quantity records membership in the virtual source without claiming real stock.
             db.execute("INSERT INTO stock(container_id,product_id,quantity) VALUES(?,?,0) ON CONFLICT(container_id,product_id) DO NOTHING",
                        (virtual["id"], product_id))
+        s_racks = load_s_racks(db, cleaned, site)
     location_count = sum(bool(item[7]) for item in cleaned)
-    return len(cleaned), total_units, location_count
+    return len(cleaned), total_units, location_count, s_racks
 
 
 # ---------------------------------------------------------------------------
@@ -1182,10 +1233,10 @@ def import_data():
             return redirect(url_for("import_data"))
         try:
             workbook = load_workbook(upload, read_only=True, data_only=True)
+            site = request.form.get("site") or user_site() or "Retiro"
+            if site not in ("Bariloche", "Retiro"):
+                raise ValueError("Elegí Bariloche o Retiro como depósito de los racks.")
             if request.form.get("tipo") == "stock":
-                site = request.form.get("site", "Retiro")
-                if site not in ("Bariloche", "Retiro"):
-                    raise ValueError("Elegí Bariloche o Retiro como depósito de los racks.")
                 sheet = workbook["STOCK"] if "STOCK" in workbook.sheetnames else workbook.worksheets[0]
                 r = import_stock_sheet(get_db(), sheet, site)
                 n = lambda v: f"{v:,}".replace(",", ".")
@@ -1202,8 +1253,15 @@ def import_data():
                 return redirect(url_for("import_data"))
             if "elementos" in workbook.sheetnames:
                 db = get_db()
-                count, total_units, location_count = import_elementos_sheet(db, workbook["elementos"])
-                flash(f"Importación lista: {count:,} productos cargados en DEPOSITO VIRTUAL con {total_units:,} unidades lógicas para PICK. No se sumaron al stock físico.".replace(",", "."), "success")
+                count, total_units, location_count, s_racks = import_elementos_sheet(db, workbook["elementos"], site)
+                message = f"Importación lista: {count:,} productos cargados en DEPOSITO VIRTUAL con {total_units:,} unidades lógicas para PICK."
+                if s_racks["racks"]:
+                    numbers = [r.split()[-1] for r in s_racks["racks"]]
+                    message += (f" S RACK en {site}: {len(numbers)} racks ({', '.join(numbers)}) con {s_racks['units']:,} unidades;"
+                                f" {s_racks['created']} racks nuevos.")
+                else:
+                    message += " La planilla no trae ubicaciones S RACK."
+                flash(message.replace(",", "X").replace("X ", ", ").replace("X", "."), "success")
                 return redirect(url_for("import_data"))
             if not {"Contenedores", "Productos", "Stock"}.issubset(workbook.sheetnames):
                 raise ValueError("No encontré la hoja elementos ni la plantilla con hojas Contenedores, Productos y Stock.")
