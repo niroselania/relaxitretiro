@@ -379,7 +379,26 @@ def dashboard():
       LEFT JOIN containers t ON t.id=m.to_container_id
       WHERE {move_filter}
       ORDER BY m.id DESC LIMIT 8""".replace("{move_filter}", move_filter), move_args).fetchall()
-    return render_template("dashboard.html", stats=stats, recent=recent)
+    week_rows = {
+        row[0]: row[1]
+        for row in db.execute(
+            "SELECT date(m.created_at), COUNT(*) FROM movements m LEFT JOIN containers f ON f.id=m.from_container_id "
+            "LEFT JOIN containers t ON t.id=m.to_container_id "
+            f"WHERE date(m.created_at) >= date('now','localtime','-6 days') AND {move_filter} GROUP BY 1", move_args
+        )
+    }
+    today = datetime.now().astimezone().date()
+    labels = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
+    week = []
+    peak = 1
+    for offset in range(6, -1, -1):
+        day = today - timedelta(days=offset)
+        count = int(week_rows.get(day.isoformat(), 0) or 0)
+        peak = max(peak, count)
+        week.append({"label": labels[day.weekday()], "count": count})
+    for item in week:
+        item["pct"] = round(100 * item["count"] / peak) if peak else 0
+    return render_template("dashboard.html", stats=stats, recent=recent, week=week)
 
 
 def next_container_code(db):
