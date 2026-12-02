@@ -510,15 +510,17 @@ def container_detail(container_id):
     children = db.execute("""SELECT c.*,COALESCE(SUM(s.quantity),0) units,COUNT(DISTINCT s.product_id) products_count
       FROM containers c LEFT JOIN stock s ON s.container_id=c.id WHERE c.parent_id=? AND c.active=1
       GROUP BY c.id ORDER BY c.name COLLATE NOCASE""", (container_id,)).fetchall()
+    children = sorted(children, key=lambda c: natural_key(c["name"]))
     parent = db.execute("SELECT id,name FROM containers WHERE id=?", (container["parent_id"],)).fetchone() if container["parent_id"] else None
     subtree = [container_id]
     for cid in subtree:
         subtree.extend(r[0] for r in db.execute("SELECT id FROM containers WHERE parent_id=? AND active=1", (cid,)).fetchall())
     excluded = ",".join("?" for _ in subtree)
+    total_units = db.execute(f"SELECT COALESCE(SUM(quantity),0) FROM stock WHERE container_id IN ({excluded})", subtree).fetchone()[0]
     own, own_args = own_sql("containers")
     move_targets = db.execute(f"SELECT id,name,code,site FROM containers WHERE active=1 AND {own} AND id NOT IN ({excluded}) ORDER BY name COLLATE NOCASE", (*own_args, *subtree)).fetchall()
     return render_template("container_detail.html", container=container, products=products, children=children,
-                           parent=parent, move_targets=move_targets)
+                           parent=parent, move_targets=move_targets, total_units=total_units)
 
 
 @app.post("/contenedores/<int:container_id>/editar")
@@ -990,39 +992,56 @@ def parse_s_racks(text):
     return found
 
 
+def natural_key(text):
+    """Ordena "S RACKS 1-1-2" antes que "S RACKS 1-1-10"."""
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", text or "")]
+
+
 def load_s_racks(db, cleaned, site):
-    """Crea un S RACK por cada número de rack principal y le carga las unidades de la planilla."""
-    per_rack = {}
+    """Crea S RACKS N (rack principal) con un subcontenedor S RACKS N-posición-caja y les carga las unidades."""
+    per_box = {}
     for item in cleaned:
-        for rack, _detail, qty in parse_s_racks(item[7]):
+        for rack, detail, qty in parse_s_racks(item[7]):
             if qty > 0:
-                bucket = per_rack.setdefault(rack, {})
+                bucket = per_box.setdefault((rack, detail), {})
                 bucket[item[0]] = bucket.get(item[0], 0) + qty
-    # La planilla es una foto completa: se reemplaza el stock de los S RACK cargados antes en este depósito.
+    # La planilla es una foto completa: se reemplaza el stock de los S RACKS cargados antes en este depósito.
     db.execute("DELETE FROM stock WHERE container_id IN (SELECT id FROM containers WHERE from_elementos=1 AND site=?)", (site,))
     created = units = 0
-    names = []
-    for rack in sorted(per_rack):
-        name = f"S RACK {rack}"
-        found = db.execute("SELECT id FROM containers WHERE active=1 AND is_virtual=0 AND from_stock_sheet=0 AND site=? "
-                           "AND REPLACE(REPLACE(UPPER(name),'-',' '),'  ',' ') IN (?,?)",
-                           (site, name, f"S RACKS {rack}")).fetchone()
+    rack_ids = {}
+
+    def ensure(name, parent_id, aliases):
+        nonlocal created
+        marks = ",".join("?" for _ in aliases)
+        found = db.execute(f"SELECT id FROM containers WHERE active=1 AND is_virtual=0 AND from_stock_sheet=0 AND site=? "
+                           f"AND REPLACE(REPLACE(REPLACE(UPPER(name),'-',' '),'  ',' '),'  ',' ') IN ({marks}) "
+                           f"AND COALESCE(parent_id,0)=COALESCE(?,0) ORDER BY id LIMIT 1", (site, *aliases, parent_id)).fetchone()
         if found:
-            db.execute("UPDATE containers SET from_elementos=1 WHERE id=?", (found["id"],))
-        else:
-            code = next_container_code(db)
-            db.execute("INSERT INTO containers(code,name,location,site,parent_id,from_elementos,created_at) "
-                       "VALUES(?,?,?,?,NULL,1,?)", (code, name, "Planilla elementos", site, now_text()))
-            found = db.execute("SELECT id FROM containers WHERE code=?", (code,)).fetchone()
-            created += 1
-        names.append(name)
-        for sku, qty in per_rack[rack].items():
+            db.execute("UPDATE containers SET name=?,from_elementos=1 WHERE id=?", (name, found["id"]))
+            return found["id"]
+        code = next_container_code(db)
+        db.execute("INSERT INTO containers(code,name,location,site,parent_id,from_elementos,created_at) "
+                   "VALUES(?,?,?,?,?,1,?)", (code, name, "Planilla elementos", site, parent_id, now_text()))
+        created += 1
+        return db.execute("SELECT id FROM containers WHERE code=?", (code,)).fetchone()["id"]
+
+    boxes = 0
+    for rack, detail in sorted(per_box, key=lambda k: (k[0], natural_key(k[1]))):
+        if rack not in rack_ids:
+            rack_ids[rack] = ensure(f"S RACKS {rack}", None, (f"S RACKS {rack}", f"S RACK {rack}"))
+        target = rack_ids[rack]
+        if detail:
+            spaced = detail.replace("-", " ")
+            target = ensure(f"S RACKS {rack}-{detail}", rack_ids[rack],
+                            (f"S RACKS {rack} {spaced}", f"S RACK {rack} {spaced}"))
+            boxes += 1
+        for sku, qty in per_box[(rack, detail)].items():
             product = db.execute("SELECT id FROM products WHERE sku=?", (sku,)).fetchone()
             db.execute("INSERT INTO stock(container_id,product_id,quantity) VALUES(?,?,?) "
-                       "ON CONFLICT(container_id,product_id) DO UPDATE SET quantity=excluded.quantity",
-                       (found["id"], product["id"], qty))
+                       "ON CONFLICT(container_id,product_id) DO UPDATE SET quantity=quantity+excluded.quantity",
+                       (target, product["id"], qty))
             units += qty
-    return {"racks": names, "created": created, "units": units}
+    return {"racks": [f"S RACKS {r}" for r in sorted(rack_ids)], "boxes": boxes, "created": created, "units": units}
 
 
 def import_elementos_sheet(db, sheet, site="Retiro"):
@@ -1257,8 +1276,8 @@ def import_data():
                 message = f"Importación lista: {count:,} productos cargados en DEPOSITO VIRTUAL con {total_units:,} unidades lógicas para PICK."
                 if s_racks["racks"]:
                     numbers = [r.split()[-1] for r in s_racks["racks"]]
-                    message += (f" S RACK en {site}: {len(numbers)} racks ({', '.join(numbers)}) con {s_racks['units']:,} unidades;"
-                                f" {s_racks['created']} racks nuevos.")
+                    message += (f" S RACKS en {site}: {len(numbers)} racks ({', '.join(numbers)}) con {s_racks['boxes']:,} subcontenedores"
+                                f" (posición-caja) y {s_racks['units']:,} unidades; {s_racks['created']} contenedores nuevos.")
                 else:
                     message += " La planilla no trae ubicaciones S RACK."
                 flash(message.replace(",", "X").replace("X ", ", ").replace("X", "."), "success")
