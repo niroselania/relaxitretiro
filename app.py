@@ -85,6 +85,38 @@ def close_db(_error=None):
         db.close()
 
 
+S_RACK_NAME = re.compile(r"^\s*S\s*-?\s*RACKS?\s*0*(\d+)\s*((?:-\s*\d+\s*)*)$", re.IGNORECASE)
+
+
+def group_s_rack_boxes(db):
+    """Las cajas sueltas "S RACKS 1-1-1" quedan dentro de su rack principal "S RACKS 1" (lo crea si falta).
+    Así en Ubicaciones registradas solo se ven los racks principales."""
+    mains, loose = {}, []
+    for c in db.execute("SELECT id,name,site FROM containers WHERE active=1 AND is_virtual=0 AND from_stock_sheet=0 "
+                        "AND parent_id IS NULL AND UPPER(name) LIKE 'S%RACK%'"):
+        match = S_RACK_NAME.match(c["name"])
+        if not match:
+            continue
+        if match.group(2).strip():
+            loose.append((c, int(match.group(1))))
+        else:
+            mains.setdefault((c["site"], int(match.group(1))), c["id"])
+    moved = 0
+    for box, rack in loose:
+        key = (box["site"], rack)
+        if key not in mains:
+            last = db.execute("SELECT MAX(CAST(code AS INTEGER)) FROM containers WHERE code GLOB '[0-9]*' AND length(code)=12").fetchone()[0]
+            candidate = (int(last) + 1) if last else 1
+            while db.execute("SELECT 1 FROM containers WHERE code=?", (f"{candidate:012d}",)).fetchone():
+                candidate += 1
+            db.execute("INSERT INTO containers(code,name,location,site,parent_id,created_at) VALUES(?,?,?,?,NULL,?)",
+                       (f"{candidate:012d}", f"S RACKS {rack}", "", box["site"], now_text()))
+            mains[key] = db.execute("SELECT id FROM containers WHERE code=?", (f"{candidate:012d}",)).fetchone()["id"]
+        db.execute("UPDATE containers SET parent_id=? WHERE id=?", (mains[key], box["id"]))
+        moved += 1
+    return moved
+
+
 def init_db():
     db = get_db()
     db.executescript(SCHEMA)
@@ -150,6 +182,7 @@ def init_db():
         code = f"{candidate:012d}"
         db.execute("INSERT INTO containers(code,name,location,site,active,parent_id,is_virtual,created_at) VALUES(?,?,?,?,1,NULL,1,?)",
                    (code, "DEPOSITO VIRTUAL", "Stock lógico sin inventario físico", "Retiro", now_text()))
+    group_s_rack_boxes(db)
     db.commit()
 
 
@@ -397,13 +430,25 @@ def next_container_code(db):
 @login_required
 def containers():
     q = request.args.get("q", "").strip()
+    if group_s_rack_boxes(get_db()):
+        get_db().commit()
     visible, visible_args = visible_sql("c")
     own, own_args = own_sql("c")
-    rows = get_db().execute(f"""SELECT c.*, COALESCE(SUM(s.quantity),0) units,
-      COUNT(DISTINCT s.product_id) products_count
-      FROM containers c LEFT JOIN stock s ON s.container_id=c.id
-      WHERE c.active=1 AND c.is_virtual=0 AND {visible} AND (?='' OR c.name LIKE ? OR c.code LIKE ? OR c.location LIKE ?)
-      GROUP BY c.id ORDER BY c.name COLLATE NOCASE""", (*visible_args, q, f"%{q}%", f"%{q}%", f"%{q}%")).fetchall()
+    # Sin búsqueda se listan solo los contenedores principales (S RACKS 1, 2…); sus cajas se ven al entrar.
+    # Las unidades y productos suman todo lo que hay dentro (subcontenedores incluidos).
+    rows = get_db().execute(f"""WITH RECURSIVE tree(root_id, id) AS (
+        SELECT id, id FROM containers WHERE active=1
+        UNION ALL SELECT tree.root_id, ch.id FROM tree JOIN containers ch ON ch.parent_id=tree.id AND ch.active=1)
+      SELECT c.*, p.name parent_name,
+        (SELECT COALESCE(SUM(s.quantity),0) FROM tree t JOIN stock s ON s.container_id=t.id WHERE t.root_id=c.id) units,
+        (SELECT COUNT(DISTINCT s.product_id) FROM tree t JOIN stock s ON s.container_id=t.id WHERE t.root_id=c.id AND s.quantity>0) products_count,
+        (SELECT COUNT(*) FROM containers ch WHERE ch.parent_id=c.id AND ch.active=1) children_count
+      FROM containers c LEFT JOIN containers p ON p.id=c.parent_id
+      WHERE c.active=1 AND c.is_virtual=0 AND {visible}
+        AND ((?='' AND (c.parent_id IS NULL OR p.id IS NULL OR p.active=0))
+             OR (?!='' AND (c.name LIKE ? OR c.code LIKE ? OR c.location LIKE ?)))""",
+      (*visible_args, q, q, f"%{q}%", f"%{q}%", f"%{q}%")).fetchall()
+    rows = sorted(rows, key=lambda c: natural_key(c["name"]))
     parents = get_db().execute(f"SELECT id,name,code,site FROM containers c WHERE active=1 AND {own} ORDER BY name COLLATE NOCASE", own_args).fetchall()
     virtual = get_db().execute("SELECT * FROM containers WHERE active=1 AND is_virtual=1 LIMIT 1").fetchone()
     virtual_product_count = 0
@@ -1010,30 +1055,31 @@ def load_s_racks(db, cleaned, site):
     created = units = 0
     rack_ids = {}
 
-    def ensure(name, parent_id, aliases):
+    def ensure(name, parent_id, rack, detail):
+        """Reutiliza el contenedor con el mismo número aunque esté escrito distinto (S-RACK 001, S RACK 1…)."""
         nonlocal created
-        marks = ",".join("?" for _ in aliases)
-        found = db.execute(f"SELECT id FROM containers WHERE active=1 AND is_virtual=0 AND from_stock_sheet=0 AND site=? "
-                           f"AND REPLACE(REPLACE(REPLACE(UPPER(name),'-',' '),'  ',' '),'  ',' ') IN ({marks}) "
-                           f"AND COALESCE(parent_id,0)=COALESCE(?,0) ORDER BY id LIMIT 1", (site, *aliases, parent_id)).fetchone()
-        if found:
-            db.execute("UPDATE containers SET name=?,from_elementos=1 WHERE id=?", (name, found["id"]))
-            return found["id"]
+        wanted = (rack, tuple(int(n) for n in detail.split("-")) if detail else ())
+        for c in db.execute("SELECT id,name FROM containers WHERE active=1 AND is_virtual=0 AND from_stock_sheet=0 AND site=? "
+                            "AND COALESCE(parent_id,0)=COALESCE(?,0) AND UPPER(name) LIKE 'S%RACK%' ORDER BY id",
+                            (site, parent_id)):
+            match = S_RACK_NAME.match(c["name"])
+            if match and (int(match.group(1)), tuple(int(n) for n in re.findall(r"\d+", match.group(2)))) == wanted:
+                db.execute("UPDATE containers SET name=?,from_elementos=1 WHERE id=?", (name, c["id"]))
+                return c["id"]
         code = next_container_code(db)
         db.execute("INSERT INTO containers(code,name,location,site,parent_id,from_elementos,created_at) "
                    "VALUES(?,?,?,?,?,1,?)", (code, name, "Planilla elementos", site, parent_id, now_text()))
         created += 1
         return db.execute("SELECT id FROM containers WHERE code=?", (code,)).fetchone()["id"]
 
+    group_s_rack_boxes(db)
     boxes = 0
     for rack, detail in sorted(per_box, key=lambda k: (k[0], natural_key(k[1]))):
         if rack not in rack_ids:
-            rack_ids[rack] = ensure(f"S RACKS {rack}", None, (f"S RACKS {rack}", f"S RACK {rack}"))
+            rack_ids[rack] = ensure(f"S RACKS {rack}", None, rack, "")
         target = rack_ids[rack]
         if detail:
-            spaced = detail.replace("-", " ")
-            target = ensure(f"S RACKS {rack}-{detail}", rack_ids[rack],
-                            (f"S RACKS {rack} {spaced}", f"S RACK {rack} {spaced}"))
+            target = ensure(f"S RACKS {rack}-{detail}", rack_ids[rack], rack, detail)
             boxes += 1
         for sku, qty in per_box[(rack, detail)].items():
             product = db.execute("SELECT id FROM products WHERE sku=?", (sku,)).fetchone()
