@@ -671,7 +671,46 @@ def container_label(container_id):
 @login_required
 def print_container_label(container_id):
     container = visible_container(get_db(), container_id)
-    return render_template("label.html", container=container)
+    return render_template("label.html", containers=[container])
+
+
+@app.route("/contenedores/imprimir-varios")
+@login_required
+def print_container_labels():
+    """Imprime las etiquetas de los contenedores elegidos (consecutivos o salteados), una por página."""
+    ids = list(dict.fromkeys(int(v) for v in request.args.getlist("c") if v.isdigit()))
+    db = get_db()
+    if request.args.get("incluir") == "1":
+        # Agrega las cajas de cada contenedor elegido, a continuación de su rack.
+        expanded = []
+        for cid in ids:
+            stack = [cid]
+            while stack:
+                current = stack.pop(0)
+                if current in expanded:
+                    continue
+                expanded.append(current)
+                kids = db.execute("SELECT id,name FROM containers WHERE parent_id=? AND active=1", (current,)).fetchall()
+                stack = [k["id"] for k in sorted(kids, key=lambda k: natural_key(k["name"]))] + stack
+        ids = expanded
+    if not ids:
+        flash("Seleccioná al menos un contenedor para imprimir.", "error")
+        return redirect(request.referrer or url_for("containers"))
+    if len(ids) > 1000:
+        flash("Podés imprimir hasta 1000 etiquetas de contenedores por vez.", "error")
+        return redirect(request.referrer or url_for("containers"))
+    found = {}
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        marks = ",".join("?" for _ in chunk)
+        for c in db.execute(f"SELECT * FROM containers WHERE active=1 AND id IN ({marks})", chunk):
+            if can_see(c):
+                found[c["id"]] = c
+    containers = [found[cid] for cid in ids if cid in found]
+    if not containers:
+        flash("Los contenedores elegidos ya no están disponibles.", "error")
+        return redirect(request.referrer or url_for("containers"))
+    return render_template("label.html", containers=containers)
 
 
 @app.route("/productos")
