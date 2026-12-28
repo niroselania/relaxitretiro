@@ -51,7 +51,7 @@ def search(code, color=None):
         sql = """SELECT p.sku,p.name,p.item,p.color,p.size,
           COALESCE(SUM(CASE WHEN c.is_virtual=0 AND c.active=1 THEN s.quantity ELSE 0 END),0) physical_units,
           GROUP_CONCAT(CASE
-            WHEN c.is_virtual=1 AND c.active=1 THEN 'DEPOSITO VIRTUAL · listo para PICK'
+            WHEN c.is_virtual=1 AND c.active=1 THEN 'EXHIBISION · listo para PICK'
             WHEN c.is_virtual=0 AND c.active=1 AND s.quantity>0 THEN c.name || ' (' || s.quantity || ')'
           END, ' · ') locations
           FROM products p

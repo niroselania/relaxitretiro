@@ -181,7 +181,9 @@ def init_db():
             candidate += 1
         code = f"{candidate:012d}"
         db.execute("INSERT INTO containers(code,name,location,site,active,parent_id,is_virtual,created_at) VALUES(?,?,?,?,1,NULL,1,?)",
-                   (code, "DEPOSITO VIRTUAL", "Stock lógico sin inventario físico", "Retiro", now_text()))
+                   (code, "EXHIBISION", "Stock lógico sin inventario físico", "Retiro", now_text()))
+    # El Depósito Virtual se llama ahora EXHIBISION (solo cambia el nombre).
+    db.execute("UPDATE containers SET name='EXHIBISION' WHERE is_virtual=1 AND UPPER(name) IN ('DEPOSITO VIRTUAL','DEPÓSITO VIRTUAL')")
     group_s_rack_boxes(db)
     db.commit()
 
@@ -228,7 +230,7 @@ def user_site():
 
 def visible_sql(alias="c"):
     """Contenedores que ve el usuario: los de su depósito más los compartidos
-    (Depósito Virtual y racks de la planilla de stock)."""
+    (EXHIBISION y racks de la planilla de stock)."""
     site = user_site()
     if site is None:
         return "1=1", ()
@@ -475,7 +477,7 @@ def create_container():
             flash("El contenedor principal ya no está disponible.", "error")
             return redirect(url_for("containers"))
         if parent["is_virtual"]:
-            flash("El Depósito Virtual es aislado y no puede tener subcontenedores.", "error")
+            flash("EXHIBISION es aislado y no puede tener subcontenedores.", "error")
             return redirect(url_for("containers"))
         site = parent["site"]
     if site not in ("Bariloche", "Retiro"):
@@ -518,7 +520,7 @@ def create_container_batch():
             flash("El contenedor principal ya no está disponible.", "error")
             return redirect(url_for("containers"))
         if parent["is_virtual"]:
-            flash("El Depósito Virtual es aislado y no puede tener subcontenedores.", "error")
+            flash("EXHIBISION es aislado y no puede tener subcontenedores.", "error")
             return redirect(url_for("containers"))
         site = parent["site"]
     if site not in ("Bariloche", "Retiro"):
@@ -551,7 +553,9 @@ def container_detail(container_id):
     db = get_db()
     container = visible_container(db, container_id)
     products = db.execute("""SELECT p.*,s.quantity FROM stock s JOIN products p ON p.id=s.product_id
-      WHERE s.container_id=? ORDER BY p.name COLLATE NOCASE""", (container_id,)).fetchall()
+      WHERE s.container_id=? ORDER BY p.item COLLATE NOCASE,p.color COLLATE NOCASE,
+        CASE UPPER(TRIM(p.size)) WHEN 'XXS' THEN 1 WHEN 'XS' THEN 2 WHEN 'S' THEN 3 WHEN 'M' THEN 4
+          WHEN 'L' THEN 5 WHEN 'XL' THEN 6 WHEN 'XXL' THEN 7 WHEN 'XXXL' THEN 8 ELSE 20 END,p.size,p.name COLLATE NOCASE""", (container_id,)).fetchall()
     children = db.execute("""SELECT c.*,COALESCE(SUM(s.quantity),0) units,COUNT(DISTINCT s.product_id) products_count
       FROM containers c LEFT JOIN stock s ON s.container_id=c.id WHERE c.parent_id=? AND c.active=1
       GROUP BY c.id ORDER BY c.name COLLATE NOCASE""", (container_id,)).fetchall()
@@ -575,7 +579,7 @@ def edit_container(container_id):
     db = get_db()
     container = visible_container(db, container_id)
     if container["is_virtual"]:
-        flash("El Depósito Virtual no se puede editar ni mover.", "error")
+        flash("EXHIBISION no se puede editar ni mover.", "error")
         return redirect(url_for("container_detail", container_id=container_id))
     name = request.form.get("name", "").strip()
     location = request.form.get("location", "").strip()
@@ -593,7 +597,7 @@ def edit_container(container_id):
         if parent_id and not can_see(parent):
             flash("El contenedor de destino no está disponible.", "error")
         elif parent and parent["is_virtual"]:
-            flash("El Depósito Virtual es aislado y no puede contener otros contenedores.", "error")
+            flash("EXHIBISION es aislado y no puede contener otros contenedores.", "error")
         else:
             site = parent["site"] if parent else (user_site() or request.form.get("site", ""))
             if site not in ("Bariloche", "Retiro"):
@@ -633,7 +637,7 @@ def delete_container(container_id):
     db = get_db()
     container = visible_container(db, container_id)
     if container["is_virtual"]:
-        flash("El Depósito Virtual protegido no se puede eliminar.", "error")
+        flash("EXHIBISION protegido no se puede eliminar.", "error")
         return redirect(url_for("containers"))
     subtree = [container_id]
     for cid in subtree:
@@ -821,7 +825,7 @@ def size_finder():
         rows = get_db().execute(f"""SELECT p.sku,p.name,p.item,p.color,p.size,
           COALESCE(SUM(CASE WHEN c.is_virtual=0 AND c.active=1 THEN s.quantity ELSE 0 END),0) physical_units,
           GROUP_CONCAT(CASE
-            WHEN c.is_virtual=1 AND c.active=1 THEN 'DEPOSITO VIRTUAL · listo para PICK'
+            WHEN c.is_virtual=1 AND c.active=1 THEN 'EXHIBISION · listo para PICK'
             WHEN c.is_virtual=0 AND c.active=1 AND s.quantity>0 THEN c.name || ' (' || s.quantity || ')'
           END, ' · ') locations
           FROM products p
@@ -901,7 +905,7 @@ def create_product():
 @login_required
 def stock_view():
     # Mismas columnas que Productos. Solo cuenta los racks del local cargados en el sistema:
-    # excluye el Depósito Virtual y los racks generados por la planilla de stock.
+    # excluye EXHIBISION y los racks generados por la planilla de stock.
     q = request.args.get("q", "").strip()
     page_size = 100
     page = max(1, request.args.get("page", 1, type=int))
@@ -996,7 +1000,7 @@ def movements():
                 if not can_see(destination_container):
                     raise ValueError("El contenedor de destino ya no está disponible.")
                 if destination_container["is_virtual"]:
-                    raise ValueError("El Depósito Virtual solo se puede usar como origen PICK.")
+                    raise ValueError("EXHIBISION solo se puede usar como origen PICK.")
                 with db:
                     for pid, quantity in quantities.items():
                         product = db.execute("SELECT id,legacy_units,virtual_units,name FROM products WHERE id=? AND active=1", (pid,)).fetchone()
@@ -1009,7 +1013,7 @@ def movements():
                             source_label = "legacy"
                         elif source_container and source_container["is_virtual"]:
                             if product["virtual_units"] < quantity:
-                                raise ValueError(f"No hay {quantity} unidades disponibles de {product['name']} en el Depósito Virtual.")
+                                raise ValueError(f"No hay {quantity} unidades disponibles de {product['name']} en EXHIBISION.")
                             db.execute("UPDATE products SET virtual_units=virtual_units-? WHERE id=?", (quantity, pid))
                             source_label = "virtual"
                         else:
@@ -1161,7 +1165,7 @@ def import_elementos_sheet(db, sheet, site="Retiro"):
     with db:
         virtual = db.execute("SELECT id FROM containers WHERE is_virtual=1 AND active=1 LIMIT 1").fetchone()
         if not virtual:
-            raise ValueError("No se encontró el Depósito Virtual. Reiniciá el servicio para actualizarlo.")
+            raise ValueError("No se encontró EXHIBISION. Reiniciá el servicio para actualizarlo.")
         for item in cleaned:
             db.execute("""INSERT INTO products(sku,name,item,color,size,description,legacy_units,virtual_units,source_location,color_name,season,created_at)
               VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(sku) DO UPDATE SET
@@ -1358,7 +1362,7 @@ def import_data():
             if "elementos" in workbook.sheetnames:
                 db = get_db()
                 count, total_units, location_count, s_racks = import_elementos_sheet(db, workbook["elementos"], site)
-                message = f"Importación lista: {count:,} productos cargados en DEPOSITO VIRTUAL con {total_units:,} unidades lógicas para PICK."
+                message = f"Importación lista: {count:,} productos cargados en EXHIBISION con {total_units:,} unidades lógicas para PICK."
                 if s_racks["racks"]:
                     numbers = [r.split()[-1] for r in s_racks["racks"]]
                     message += (f" S RACKS en {site}: {len(numbers)} racks ({', '.join(numbers)}) con {s_racks['boxes']:,} subcontenedores"
