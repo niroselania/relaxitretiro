@@ -647,6 +647,74 @@ def empty_container(container_id):
     return redirect(back)
 
 
+def find_product_by_code(db, code):
+    """Busca la prenda por el código escaneado (SKU), tolerando ceros iniciales de UPC/EAN."""
+    code = (code or "").strip()
+    if not code:
+        return None
+    row = db.execute("SELECT * FROM products WHERE active=1 AND sku=?", (code,)).fetchone()
+    if row:
+        return row
+    rows = db.execute("SELECT * FROM products WHERE active=1 AND LTRIM(UPPER(sku),'0')=LTRIM(UPPER(?),'0') LIMIT 2", (code,)).fetchall()
+    return rows[0] if len(rows) == 1 else None
+
+
+@app.route("/contenedores/<int:container_id>/piquear/buscar")
+@login_required
+@admin_required
+def pick_lookup(container_id):
+    """Reconoce la prenda escaneada para pedir confirmación antes de agregarla."""
+    db = get_db()
+    container = visible_container(db, container_id)
+    if container["is_virtual"]:
+        return jsonify(ok=False, error="No se puede piquear dentro de EXHIBISION.")
+    product = find_product_by_code(db, request.args.get("code", ""))
+    if not product:
+        return jsonify(ok=False, error=f"No encontramos una prenda con el código {request.args.get('code', '').strip()}.")
+    current = db.execute("SELECT quantity FROM stock WHERE container_id=? AND product_id=?", (container_id, product["id"])).fetchone()
+    return jsonify(ok=True, product={"id": product["id"], "sku": product["sku"], "name": product["name"],
+                                     "item": product["item"], "color": product["color"], "size": product["size"],
+                                     "description": product["description"], "exhibition_units": product["virtual_units"],
+                                     "in_container": current["quantity"] if current else 0})
+
+
+@app.post("/contenedores/<int:container_id>/piquear")
+@login_required
+@admin_required
+def pick_into_container(container_id):
+    """Copia la prenda de EXHIBISION a este contenedor (EXHIBISION no se descuenta)."""
+    db = get_db()
+    container = visible_container(db, container_id)
+    back = url_for("container_detail", container_id=container_id) + "#piquear"
+    if container["is_virtual"]:
+        flash("No se puede piquear dentro de EXHIBISION.", "error")
+        return redirect(back)
+    product_id = request.form.get("product_id", "")
+    product = db.execute("SELECT * FROM products WHERE id=? AND active=1", (int(product_id),)).fetchone() if product_id.isdigit() else None
+    if not product:
+        flash("No se reconoció la prenda escaneada. Probá de nuevo.", "error")
+        return redirect(back)
+    try:
+        quantity = int(request.form.get("quantity", "1"))
+    except ValueError:
+        quantity = 0
+    if not 1 <= quantity <= 9999:
+        flash("Ingresá una cantidad válida (1 o más).", "error")
+        return redirect(back)
+    virtual = db.execute("SELECT id FROM containers WHERE is_virtual=1 AND active=1 LIMIT 1").fetchone()
+    with db:
+        db.execute("INSERT INTO stock(container_id,product_id,quantity) VALUES(?,?,?) "
+                   "ON CONFLICT(container_id,product_id) DO UPDATE SET quantity=quantity+excluded.quantity",
+                   (container_id, product["id"], quantity))
+        db.execute("INSERT INTO movements(created_at,user_id,from_container_id,to_container_id,from_source,product_id,quantity,note) "
+                   "VALUES(?,?,?,?,'virtual',?,?,?)", (now_text(), session["user_id"], virtual["id"] if virtual else None,
+                                                     container_id, product["id"], quantity, "Piqueo en contenedor (copia de EXHIBISION)"))
+    total = db.execute("SELECT quantity FROM stock WHERE container_id=? AND product_id=?", (container_id, product["id"])).fetchone()[0]
+    flash(f"Se agregó {quantity} u. de {product['name']} ({product['sku']}) a {container['name']}. "
+          f"Ahora hay {total} u. en este contenedor.", "success")
+    return redirect(back)
+
+
 @app.post("/contenedores/<int:container_id>/productos/<int:product_id>/quitar")
 @login_required
 @admin_required
