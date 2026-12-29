@@ -612,6 +612,41 @@ def edit_container(container_id):
     return redirect(url_for("container_detail", container_id=container_id) + "#editar")
 
 
+@app.post("/contenedores/<int:container_id>/vaciar")
+@login_required
+@admin_required
+def empty_container(container_id):
+    """Elimina todo el contenido (y el de sus subcontenedores); los contenedores quedan intactos."""
+    db = get_db()
+    container = visible_container(db, container_id)
+    back = request.form.get("next") or url_for("container_detail", container_id=container_id)
+    if not back.startswith("/"):
+        back = url_for("container_detail", container_id=container_id)
+    if container["is_virtual"]:
+        flash("EXHIBISION no se puede vaciar.", "error")
+        return redirect(back)
+    subtree = [container_id]
+    for cid in subtree:
+        subtree.extend(r[0] for r in db.execute("SELECT id FROM containers WHERE parent_id=? AND active=1", (cid,)).fetchall())
+    units = items = 0
+    with db:
+        for cid in subtree:
+            for row in db.execute("SELECT product_id,quantity FROM stock WHERE container_id=? AND quantity>0", (cid,)).fetchall():
+                db.execute("INSERT INTO movements(created_at,user_id,from_container_id,to_container_id,from_source,product_id,quantity,note) "
+                           "VALUES(?,?,?,NULL,'container',?,?,?)", (now_text(), session["user_id"], cid, row["product_id"],
+                                                                     row["quantity"], "Vaciado de contenedor"))
+                units += row["quantity"]
+                items += 1
+        marks = ",".join("?" for _ in subtree)
+        db.execute(f"DELETE FROM stock WHERE container_id IN ({marks})", subtree)
+    if units:
+        flash(f"{container['name']} quedó vacío: se quitaron {units} unidades ({items} artículos). "
+              "El contenedor y sus subcontenedores siguen creados; la salida quedó en Movimientos.", "success")
+    else:
+        flash(f"{container['name']} ya estaba vacío.", "success")
+    return redirect(back)
+
+
 @app.post("/contenedores/<int:container_id>/productos/<int:product_id>/quitar")
 @login_required
 @admin_required

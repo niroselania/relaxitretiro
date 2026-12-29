@@ -203,3 +203,5 @@ label{color:#4d6159}
 .dash-grid.dash-single{grid-template-columns:minmax(0,1fr)}
 
 .print-bar{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:12px 14px;margin:0 0 8px;border:1px solid var(--line);border-radius:8px;background:#f7faf9;position:sticky;top:0;z-index:1}.print-count{font-weight:700;font-size:12px;color:#334148;flex:1}.print-include{display:flex;align-items:center;gap:7px;font-size:11px;cursor:pointer}.print-include input{width:auto;height:auto}.print-tip{margin:0 0 12px;font-size:11px}.check-cell{width:34px;padding-right:0}.check-cell input{width:16px;height:16px;cursor:pointer}tr.row-selected td{background:#eef7f3}
+
+.trash-form{display:inline-block;margin-left:8px;vertical-align:middle}.trash-button{width:32px;height:32px;border:1px solid #f1d6cf;border-radius:7px;background:#fff6f3;color:#b2472f;font-size:15px;cursor:pointer;line-height:1}.trash-button:hover{background:#ffe7e0;border-color:#e3a594}.row-actions{white-space:nowrap}.trash-wide{color:#b2472f;border-color:#f1d6cf}.trash-wide:hover{background:#fff1ed;color:#a23c25}
