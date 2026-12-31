@@ -10,6 +10,8 @@ services:
       SECRET_KEY: ${SECRET_KEY:?Definí SECRET_KEY en Portainer}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Definí ADMIN_PASSWORD en Portainer}
+      MASTER_USERNAME: ${MASTER_USERNAME:-MASTER}
+      MASTER_PASSWORD: ${MASTER_PASSWORD:-}
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
     volumes:
       - deposito_data:/data

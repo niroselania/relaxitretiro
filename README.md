@@ -50,6 +50,8 @@ En Portainer, creá un Stack y pegá el contenido de `compose-portainer.yaml`. E
 - `SECRET_KEY`: valor aleatorio largo usado para firmar sesiones.
 - `ADMIN_USERNAME`: usuario inicial (por defecto `admin`).
 - `ADMIN_PASSWORD`: contraseña inicial larga.
+- `MASTER_USERNAME`: usuario maestro protegido (por defecto `MASTER`). Es administrador, ve todos los depósitos y no se puede borrar ni modificar desde la app.
+- `MASTER_PASSWORD`: clave del usuario maestro. Se aplica en cada arranque, así que para cambiarla se edita esta variable y se redeploya. Si se deja vacía, usa `ADMIN_PASSWORD`.
 - `PORT`: puerto HTTP publicado (por defecto `8001`).
 - `SESSION_COOKIE_SECURE`: dejalo `false` si entrás por HTTP directo. Ponelo en `true` cuando el sitio quede detrás de HTTPS.
 - `TELEGRAM_BOT_TOKEN`: token privado creado con `@BotFather`; nunca lo publiques en GitHub.

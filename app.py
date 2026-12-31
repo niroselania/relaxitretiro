@@ -117,6 +117,28 @@ def group_s_rack_boxes(db):
     return moved
 
 
+def master_credentials():
+    """Usuario maestro protegido: se define en el environment y se reaplica en cada arranque."""
+    username = os.environ.get("MASTER_USERNAME", "").strip() or "MASTER"
+    password = os.environ.get("MASTER_PASSWORD", "") or os.environ.get("ADMIN_PASSWORD", "")
+    return username, password
+
+
+def ensure_master_user(db):
+    """Crea o repara el usuario maestro: administrador, ve todos los depósitos y su clave es la del environment."""
+    username, password = master_credentials()
+    if not password:
+        return
+    db.execute("UPDATE users SET protected=0 WHERE protected=1 AND username<>?", (username,))
+    row = db.execute("SELECT id,password_hash FROM users WHERE username=?", (username,)).fetchone()
+    if not row:
+        db.execute("INSERT INTO users(username,password_hash,role,site,protected) VALUES(?,?,'admin','Todos',1)",
+                   (username, generate_password_hash(password)))
+        return
+    new_hash = row["password_hash"] if check_password_hash(row["password_hash"], password) else generate_password_hash(password)
+    db.execute("UPDATE users SET password_hash=?,role='admin',site='Todos',protected=1,active=1 WHERE id=?", (new_hash, row["id"]))
+
+
 def init_db():
     db = get_db()
     db.executescript(SCHEMA)
@@ -124,6 +146,8 @@ def init_db():
     for table, column, declaration in [
         ("users", "role", "TEXT NOT NULL DEFAULT 'consulta'"),
         ("users", "site", "TEXT NOT NULL DEFAULT ''"),
+        ("users", "protected", "INTEGER NOT NULL DEFAULT 0"),
+        ("users", "active", "INTEGER NOT NULL DEFAULT 1"),
         ("containers", "site", "TEXT NOT NULL DEFAULT 'Bariloche'"),
         ("containers", "parent_id", "INTEGER REFERENCES containers(id)"),
         ("containers", "is_virtual", "INTEGER NOT NULL DEFAULT 0"),
@@ -174,6 +198,7 @@ def init_db():
     # The oldest account is the original owner account in existing installations.
     db.execute("UPDATE users SET role='admin' WHERE id=(SELECT MIN(id) FROM users) "
                "AND NOT EXISTS (SELECT 1 FROM users WHERE role='admin')")
+    ensure_master_user(db)
     if not db.execute("SELECT 1 FROM containers WHERE is_virtual=1 AND active=1").fetchone():
         last = db.execute("SELECT MAX(CAST(code AS INTEGER)) FROM containers WHERE code GLOB '[0-9]*' AND length(code)=12").fetchone()[0]
         candidate = (int(last) + 1) if last else 1
@@ -197,6 +222,10 @@ def login_required(view):
     def wrapped(*args, **kwargs):
         if "user_id" not in session:
             return redirect(url_for("login", next=request.path))
+        if not get_db().execute("SELECT 1 FROM users WHERE id=? AND active=1", (session["user_id"],)).fetchone():
+            session.clear()
+            flash("Tu usuario ya no existe. Ingresá con otro usuario.", "error")
+            return redirect(url_for("login"))
         return view(*args, **kwargs)
     return wrapped
 
@@ -309,7 +338,7 @@ def login():
     if request.method == "POST":
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
-        user = get_db().execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+        user = get_db().execute("SELECT * FROM users WHERE username = ? AND active=1", (username,)).fetchone()
         if user and check_password_hash(user["password_hash"], password):
             session.clear()
             session["user_id"] = user["id"]
@@ -337,7 +366,9 @@ def account():
         new = request.form.get("new_password", "")
         confirm = request.form.get("confirm_password", "")
         user = get_db().execute("SELECT * FROM users WHERE id=?", (session["user_id"],)).fetchone()
-        if not check_password_hash(user["password_hash"], current):
+        if user["protected"]:
+            flash("La clave del usuario maestro solo se cambia desde el environment (MASTER_PASSWORD) en Portainer.", "error")
+        elif not check_password_hash(user["password_hash"], current):
             flash("La contraseña actual no es correcta.", "error")
         elif len(new) < 12:
             flash("La nueva contraseña debe tener al menos 12 caracteres.", "error")
@@ -362,8 +393,46 @@ def users_admin():
         password = request.form.get("password", "")
         role = request.form.get("role", "consulta")
         site = request.form.get("site", "")
-        if request.form.get("action") == "site":
+        action = request.form.get("action")
+        if action in ("site", "delete", "password", "role"):
             user_id = request.form.get("user_id", type=int)
+            target = db.execute("SELECT * FROM users WHERE id=? AND active=1", (user_id,)).fetchone() if user_id else None
+            if not target:
+                flash("Ese usuario ya no existe.", "error")
+                return redirect(url_for("users_admin"))
+            if target["protected"]:
+                flash(f"{target['username']} es el usuario maestro protegido: no se puede borrar ni modificar desde la app.", "error")
+                return redirect(url_for("users_admin"))
+        if action == "delete":
+            if target["id"] == session["user_id"]:
+                flash("No podés borrar el usuario con el que estás conectado.", "error")
+            else:
+                # Baja lógica: el historial de movimientos sigue apuntando al usuario y se libera el nombre.
+                with db:
+                    db.execute("UPDATE users SET active=0,role='consulta',protected=0,password_hash=?,"
+                               "username=username || ' (eliminado ' || id || ')' WHERE id=?",
+                               (generate_password_hash(secrets.token_urlsafe(32)), target["id"]))
+                flash(f"Usuario {target['username']} eliminado. Su historial de movimientos se conserva.", "success")
+            return redirect(url_for("users_admin"))
+        if action == "password":
+            if len(password) < 12:
+                flash("La nueva contraseña debe tener al menos 12 caracteres.", "error")
+            else:
+                db.execute("UPDATE users SET password_hash=? WHERE id=?", (generate_password_hash(password), target["id"]))
+                db.commit()
+                flash(f"Contraseña de {target['username']} actualizada.", "success")
+            return redirect(url_for("users_admin"))
+        if action == "role":
+            if role not in ("admin", "consulta"):
+                flash("Seleccioná un perfil válido.", "error")
+            elif target["id"] == session["user_id"] and role != "admin":
+                flash("No podés quitarte a vos mismo los permisos de administrador.", "error")
+            else:
+                db.execute("UPDATE users SET role=? WHERE id=?", (role, target["id"]))
+                db.commit()
+                flash(f"Permisos de {target['username']} actualizados.", "success")
+            return redirect(url_for("users_admin"))
+        if action == "site":
             if site not in (*SITES, "Todos") or not user_id:
                 flash("Elegí un depósito válido.", "error")
             else:
@@ -388,7 +457,7 @@ def users_admin():
                 return redirect(url_for("users_admin"))
             except sqlite3.IntegrityError:
                 flash("Ese nombre de usuario ya existe.", "error")
-    users = db.execute("SELECT id,username,role,site FROM users ORDER BY username COLLATE NOCASE").fetchall()
+    users = db.execute("SELECT id,username,role,site,protected FROM users WHERE active=1 ORDER BY protected DESC,username COLLATE NOCASE").fetchall()
     return render_template("users.html", users=users)
 
 
