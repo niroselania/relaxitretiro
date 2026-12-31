@@ -120,7 +120,7 @@ def group_s_rack_boxes(db):
 def master_credentials():
     """Usuario maestro protegido: se define en el environment y se reaplica en cada arranque."""
     username = os.environ.get("MASTER_USERNAME", "").strip() or "MASTER"
-    password = os.environ.get("MASTER_PASSWORD", "") or os.environ.get("ADMIN_PASSWORD", "")
+    password = (os.environ.get("MASTER_PASSWORD", "") or os.environ.get("ADMIN_PASSWORD", "")).strip().strip('"').strip("'")
     return username, password
 
 
@@ -129,8 +129,8 @@ def ensure_master_user(db):
     username, password = master_credentials()
     if not password:
         return
-    db.execute("UPDATE users SET protected=0 WHERE protected=1 AND username<>?", (username,))
-    row = db.execute("SELECT id,password_hash FROM users WHERE username=?", (username,)).fetchone()
+    db.execute("UPDATE users SET protected=0 WHERE protected=1 AND UPPER(username)<>UPPER(?)", (username,))
+    row = db.execute("SELECT id,password_hash FROM users WHERE UPPER(username)=UPPER(?) ORDER BY active DESC LIMIT 1", (username,)).fetchone()
     if not row:
         db.execute("INSERT INTO users(username,password_hash,role,site,protected) VALUES(?,?,'admin','Todos',1)",
                    (username, generate_password_hash(password)))
@@ -181,7 +181,8 @@ def init_db():
         raise RuntimeError("Configurá SECRET_KEY y ADMIN_PASSWORD antes de iniciar el sistema.")
     # Cada usuario trabaja con un depósito: el antiguo "admin" pasa a ser el usuario RETIRO.
     if not db.execute("SELECT 1 FROM users WHERE UPPER(username)='RETIRO'").fetchone():
-        db.execute("UPDATE users SET username='RETIRO', site='Retiro' WHERE LOWER(username)='admin'")
+        db.execute("UPDATE users SET username='RETIRO', site='Retiro' WHERE LOWER(username)='admin' "
+                   "AND LOWER(username)<>LOWER(?)", (master_credentials()[0],))
     db.execute("UPDATE users SET site='Retiro' WHERE UPPER(username)='RETIRO' AND site=''")
     db.execute("UPDATE users SET site='Bariloche' WHERE UPPER(username)='BARILOCHE' AND site=''")
     db.execute("UPDATE users SET site='Retiro' WHERE site NOT IN ('Retiro','Bariloche','Todos')")
@@ -338,7 +339,8 @@ def login():
     if request.method == "POST":
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
-        user = get_db().execute("SELECT * FROM users WHERE username = ? AND active=1", (username,)).fetchone()
+        user = get_db().execute("SELECT * FROM users WHERE username = ? AND active=1", (username,)).fetchone() or \
+            get_db().execute("SELECT * FROM users WHERE UPPER(username) = UPPER(?) AND active=1 ORDER BY protected DESC LIMIT 1", (username,)).fetchone()
         if user and check_password_hash(user["password_hash"], password):
             session.clear()
             session["user_id"] = user["id"]
